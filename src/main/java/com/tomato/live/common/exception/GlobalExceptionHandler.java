@@ -1,24 +1,29 @@
 
 package com.tomato.live.common.exception;
 
+import com.tomato.live.order.service.IdempotencyConflictException;
+import jakarta.servlet.http.HttpServletRequest;
 import java.time.OffsetDateTime;
 import java.util.HashMap;
-import org.springframework.web.server.ResponseStatusException;
 import java.util.Map;
-
-import jakarta.servlet.http.HttpServletRequest;
-
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.server.ResponseStatusException;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+
+    private static final Logger log =
+            LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ApiErrorResponse> handleValidation(
@@ -28,16 +33,14 @@ public class GlobalExceptionHandler {
         Map<String, String> details = new HashMap<>();
 
         ex.getBindingResult().getFieldErrors().forEach(error ->
-                details.put(error.getField(), error.getDefaultMessage())
-        );
+                details.put(error.getField(), error.getDefaultMessage()));
 
         return buildResponse(
                 HttpStatus.BAD_REQUEST,
                 "VALIDATION_ERROR",
                 "Request validation failed",
                 details,
-                request
-        );
+                request);
     }
 
     @ExceptionHandler(DuplicateResourceException.class)
@@ -50,8 +53,20 @@ public class GlobalExceptionHandler {
                 "DUPLICATE_RESOURCE",
                 ex.getMessage(),
                 Map.of(),
-                request
-        );
+                request);
+    }
+
+    @ExceptionHandler(IdempotencyConflictException.class)
+    public ResponseEntity<ApiErrorResponse> handleIdempotencyConflict(
+            IdempotencyConflictException ex,
+            HttpServletRequest request) {
+
+        return buildResponse(
+                HttpStatus.UNPROCESSABLE_ENTITY,
+                "IDEMPOTENCY_CONFLICT",
+                ex.getMessage(),
+                Map.of(),
+                request);
     }
 
     @ExceptionHandler(BadCredentialsException.class)
@@ -64,8 +79,20 @@ public class GlobalExceptionHandler {
                 "INVALID_CREDENTIALS",
                 "Invalid email or password",
                 Map.of(),
-                request
-        );
+                request);
+    }
+
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<ApiErrorResponse> handleAccessDenied(
+            AccessDeniedException ex,
+            HttpServletRequest request) {
+
+        return buildResponse(
+                HttpStatus.FORBIDDEN,
+                "FORBIDDEN",
+                "You do not have permission to access this resource",
+                Map.of(),
+                request);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
@@ -78,8 +105,7 @@ public class GlobalExceptionHandler {
                 "INVALID_REQUEST",
                 ex.getMessage(),
                 Map.of(),
-                request
-        );
+                request);
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)
@@ -87,13 +113,15 @@ public class GlobalExceptionHandler {
             DataIntegrityViolationException ex,
             HttpServletRequest request) {
 
+        log.error("Database constraint violation on {}",
+                request.getRequestURI(), ex);
+
         return buildResponse(
                 HttpStatus.CONFLICT,
                 "DATA_CONFLICT",
                 "Request conflicts with existing data",
                 Map.of(),
-                request
-        );
+                request);
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
@@ -106,38 +134,39 @@ public class GlobalExceptionHandler {
                 "INVALID_JSON",
                 "Request body is missing or invalid",
                 Map.of(),
-                request
-        );
+                request);
     }
 
     @ExceptionHandler(ResponseStatusException.class)
-public ResponseEntity<ApiErrorResponse> handleResponseStatus(
-        ResponseStatusException ex,
-        HttpServletRequest request) {
+    public ResponseEntity<ApiErrorResponse> handleResponseStatus(
+            ResponseStatusException ex,
+            HttpServletRequest request) {
 
-    HttpStatus status = HttpStatus.valueOf(ex.getStatusCode().value());
+        HttpStatus status =
+                HttpStatus.valueOf(ex.getStatusCode().value());
 
-    return buildResponse(
-            status,
-            status.name(),
-            "Requested resource is not available",
-            Map.of(),
-            request
-    );
-}
+        return buildResponse(
+                status,
+                status.name(),
+                "Requested resource is not available",
+                Map.of(),
+                request);
+    }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiErrorResponse> handleUnexpected(
             Exception ex,
             HttpServletRequest request) {
 
+        log.error("Unexpected error on {}",
+                request.getRequestURI(), ex);
+
         return buildResponse(
                 HttpStatus.INTERNAL_SERVER_ERROR,
                 "INTERNAL_SERVER_ERROR",
                 "An unexpected error occurred",
                 Map.of(),
-                request
-        );
+                request);
     }
 
     private ResponseEntity<ApiErrorResponse> buildResponse(
@@ -151,11 +180,9 @@ public ResponseEntity<ApiErrorResponse> handleResponseStatus(
                 new ApiErrorResponse.ErrorDetail(
                         code,
                         message,
-                        details
-                ),
+                        details),
                 OffsetDateTime.now(),
-                request.getRequestURI()
-        );
+                request.getRequestURI());
 
         return ResponseEntity.status(status).body(response);
     }
