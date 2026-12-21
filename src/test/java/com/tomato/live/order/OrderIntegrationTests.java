@@ -3,17 +3,22 @@ package com.tomato.live.order;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.util.List;
 import java.util.UUID;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,6 +28,8 @@ import tools.jackson.databind.ObjectMapper;
 import com.tomato.live.auth.service.AuthService;
 import com.tomato.live.order.repository.OrderItemRepository;
 import com.tomato.live.order.repository.OrderRepository;
+import com.tomato.live.rider.entity.Rider;
+import com.tomato.live.rider.repository.RiderRepository;
 import com.tomato.live.restaurant.entity.Restaurant;
 import com.tomato.live.restaurant.repository.RestaurantRepository;
 import com.tomato.live.user.entity.User;
@@ -36,6 +43,14 @@ class OrderIntegrationTests {
 
     @Autowired
     private MockMvc mockMvc;
+    @PersistenceContext
+private EntityManager entityManager;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private RiderRepository riderRepository;
 
     @Autowired
     private UserRepository userRepository;
@@ -61,7 +76,9 @@ class OrderIntegrationTests {
     private record TestActors(
             String customerToken,
             String restaurantToken,
-            UUID restaurantId) {
+            String riderToken,
+            UUID restaurantId,
+            UUID riderId) {
     }
 
     private TestActors createActors() {
@@ -82,8 +99,17 @@ class OrderIntegrationTests {
                 UserRole.RESTAURANT
         );
 
+        User riderUser = new User(
+                UUID.randomUUID(),
+                "rider." + UUID.randomUUID() + "@test.com",
+                passwordEncoder.encode("TestPass@123"),
+                "Test Rider",
+                UserRole.RIDER
+        );
+
         userRepository.saveAndFlush(customer);
         userRepository.saveAndFlush(restaurantUser);
+        userRepository.saveAndFlush(riderUser);
 
         Restaurant restaurant = new Restaurant(
                 restaurantUser.getId(),
@@ -94,10 +120,21 @@ class OrderIntegrationTests {
 
         restaurantRepository.saveAndFlush(restaurant);
 
+        Rider rider = new Rider(
+                riderUser.getId(),
+                2,
+                28.60,
+                77.20
+        );
+
+        riderRepository.saveAndFlush(rider);
+
         return new TestActors(
                 authService.generateAuthResponse(customer).token(),
                 authService.generateAuthResponse(restaurantUser).token(),
-                restaurant.getId()
+                authService.generateAuthResponse(riderUser).token(),
+                restaurant.getId(),
+                rider.getId()
         );
     }
 
@@ -118,6 +155,71 @@ class OrderIntegrationTests {
                 }
                 """.formatted(restaurantId);
     }
+
+    private UUID createTestOrder(TestActors actors) throws Exception {
+
+        String response = mockMvc.perform(post("/api/orders")
+                        .header("Authorization",
+                                "Bearer " + actors.customerToken())
+                        .header("Idempotency-Key",
+                                UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(orderBody(actors.restaurantId())))
+                .andExpect(status().isCreated())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        return UUID.fromString(
+                objectMapper.readTree(response).get("id").asString()
+        );
+    }
+
+    private void updateOrderStatus(
+            UUID orderId,
+            String token,
+            String targetStatus,
+            int expectedHttpStatus) throws Exception {
+
+        mockMvc.perform(post("/api/orders/{id}/status", orderId)
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"status":"%s"}
+                                """.formatted(targetStatus)))
+                .andExpect(status().is(expectedHttpStatus));
+    }
+
+    private void markOrderPaid(UUID orderId) {
+
+        jdbcTemplate.update(
+                """
+                UPDATE orders
+                SET payment_status = 'PAID'
+                WHERE id = ?
+                """,
+                orderId
+        );
+    }
+
+  private void assignRiderToOrder(UUID orderId, UUID riderId) {
+
+    // Flush pending JPA changes before direct JDBC update.
+    entityManager.flush();
+
+    jdbcTemplate.update(
+            """
+            UPDATE orders
+            SET rider_id = ?
+            WHERE id = ?
+            """,
+            riderId,
+            orderId
+    );
+
+    // Remove stale Order entities from JPA first-level cache.
+    entityManager.clear();
+}
 
     @Test
     void shouldCreateOrderAndPersistItems() throws Exception {
@@ -149,6 +251,20 @@ class OrderIntegrationTests {
                 1,
                 orderItemRepository.findByOrderId(orderId).size()
         );
+
+        Integer historyCount = jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM order_status_history
+                WHERE order_id = ?
+                  AND from_status IS NULL
+                  AND to_status = 'PLACED'
+                """,
+                Integer.class,
+                orderId
+        );
+
+        assertEquals(1, historyCount);
     }
 
     @Test
@@ -270,5 +386,239 @@ class OrderIntegrationTests {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error.code")
                         .value("VALIDATION_ERROR"));
+    }
+
+    @Test
+    void customerShouldGetOwnOrder() throws Exception {
+
+        TestActors actors = createActors();
+        UUID orderId = createTestOrder(actors);
+
+        mockMvc.perform(get("/api/orders/{id}", orderId)
+                        .header("Authorization",
+                                "Bearer " + actors.customerToken()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(orderId.toString()))
+                .andExpect(jsonPath("$.status").value("PLACED"))
+                .andExpect(jsonPath("$.total").value(498.00));
+    }
+
+    @Test
+    void customerShouldNotGetAnotherCustomersOrder() throws Exception {
+
+        TestActors owner = createActors();
+        TestActors other = createActors();
+
+        UUID orderId = createTestOrder(owner);
+
+        mockMvc.perform(get("/api/orders/{id}", orderId)
+                        .header("Authorization",
+                                "Bearer " + other.customerToken()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error.code").value("FORBIDDEN"));
+    }
+
+    @Test
+    void restaurantShouldNotAcceptUnpaidOrder() throws Exception {
+
+        TestActors actors = createActors();
+        UUID orderId = createTestOrder(actors);
+
+        updateOrderStatus(
+                orderId,
+                actors.restaurantToken(),
+                "ACCEPTED",
+                409
+        );
+    }
+
+    @Test
+    void customerShouldCancelOwnPendingOrder() throws Exception {
+
+        TestActors actors = createActors();
+        UUID orderId = createTestOrder(actors);
+
+        updateOrderStatus(
+                orderId,
+                actors.customerToken(),
+                "CANCELLED",
+                200
+        );
+
+        mockMvc.perform(get("/api/orders/{id}", orderId)
+                        .header("Authorization",
+                                "Bearer " + actors.customerToken()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"));
+    }
+
+    @Test
+    void completeOrderLifecycleShouldWorkAndPersistHistory()
+            throws Exception {
+
+        TestActors actors = createActors();
+        UUID orderId = createTestOrder(actors);
+
+        // Payment is marked PAID directly in test DB.
+        // Actual payment webhook will be tested in M6.
+        markOrderPaid(orderId);
+
+        // PLACED -> ACCEPTED
+        updateOrderStatus(
+                orderId,
+                actors.restaurantToken(),
+                "ACCEPTED",
+                200
+        );
+
+        // ACCEPTED -> READY
+        updateOrderStatus(
+                orderId,
+                actors.restaurantToken(),
+                "READY",
+                200
+        );
+
+        // Rider assignment is set up as a test fixture.
+        // Actual dispatch assignment will be implemented in M4.
+        assignRiderToOrder(orderId, actors.riderId());
+
+        // READY -> PICKED_UP
+        updateOrderStatus(
+                orderId,
+                actors.riderToken(),
+                "PICKED_UP",
+                200
+        );
+
+        // PICKED_UP -> DELIVERED
+        updateOrderStatus(
+                orderId,
+                actors.riderToken(),
+                "DELIVERED",
+                200
+        );
+
+        mockMvc.perform(get("/api/orders/{id}", orderId)
+                        .header("Authorization",
+                                "Bearer " + actors.customerToken()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("DELIVERED"));
+
+        List<String> history = jdbcTemplate.queryForList(
+                """
+                SELECT to_status
+                FROM order_status_history
+                WHERE order_id = ?
+                ORDER BY id
+                """,
+                String.class,
+                orderId
+        );
+
+        assertEquals(
+                List.of(
+                        "PLACED",
+                        "ACCEPTED",
+                        "READY",
+                        "PICKED_UP",
+                        "DELIVERED"
+                ),
+                history
+        );
+    }
+
+    @Test
+    void differentRestaurantShouldNotAcceptOrder() throws Exception {
+
+        TestActors owner = createActors();
+        TestActors other = createActors();
+
+        UUID orderId = createTestOrder(owner);
+        markOrderPaid(orderId);
+
+        updateOrderStatus(
+                orderId,
+                other.restaurantToken(),
+                "ACCEPTED",
+                403
+        );
+    }
+
+
+@Test
+void illegalTransitionShouldReturn409() throws Exception {
+
+    TestActors actors = createActors();
+    UUID orderId = createTestOrder(actors);
+
+    // Assign rider so ownership check passes.
+    assignRiderToOrder(orderId, actors.riderId());
+
+    // Rider owns the order, but PLACED -> DELIVERED is illegal.
+    updateOrderStatus(
+            orderId,
+            actors.riderToken(),
+            "DELIVERED",
+            409
+    );
+}
+
+
+    @Test
+    void paidOrderShouldNotBeCancelled() throws Exception {
+
+        TestActors actors = createActors();
+        UUID orderId = createTestOrder(actors);
+
+        markOrderPaid(orderId);
+
+        updateOrderStatus(
+                orderId,
+                actors.customerToken(),
+                "CANCELLED",
+                409
+        );
+
+        mockMvc.perform(get("/api/orders/{id}", orderId)
+                        .header("Authorization",
+                                "Bearer " + actors.customerToken()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PLACED"));
+    }
+
+    @Test
+    void riderShouldNotPickUpOrderAssignedToAnotherRider()
+            throws Exception {
+
+        TestActors owner = createActors();
+        TestActors other = createActors();
+
+        UUID orderId = createTestOrder(owner);
+
+        markOrderPaid(orderId);
+
+        updateOrderStatus(
+                orderId,
+                owner.restaurantToken(),
+                "ACCEPTED",
+                200
+        );
+
+        updateOrderStatus(
+                orderId,
+                owner.restaurantToken(),
+                "READY",
+                200
+        );
+
+        assignRiderToOrder(orderId, owner.riderId());
+
+        updateOrderStatus(
+                orderId,
+                other.riderToken(),
+                "PICKED_UP",
+                403
+        );
     }
 }

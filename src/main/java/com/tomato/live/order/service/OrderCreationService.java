@@ -124,6 +124,15 @@ public class OrderCreationService {
 
         orderRepository.saveAndFlush(order);
 
+        jdbcTemplate.update(
+        """
+        INSERT INTO order_status_history
+            (order_id, from_status, to_status)
+        VALUES (?, NULL, 'PLACED')
+        """,
+        orderId
+);
+
         List<OrderItem> items = request.items().stream()
                 .map(item -> new OrderItem(
                         UUID.randomUUID(),
