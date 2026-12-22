@@ -43,6 +43,7 @@ services:
         condition: service_healthy
     environment:
       DB_URL: jdbc:postgresql://postgres:5432/tomato_live
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
       DB_USERNAME: tomato
       DB_PASSWORD: ${DB_PASSWORD}
       REDIS_HOST: redis
