@@ -17,6 +17,7 @@ import com.tomato.live.restaurant.entity.Restaurant;
 import com.tomato.live.restaurant.repository.RestaurantRepository;
 import com.tomato.live.rider.entity.Rider;
 import com.tomato.live.rider.repository.RiderRepository;
+import com.tomato.live.rider.service.RiderLocationService;
 import com.tomato.live.user.entity.User;
 import com.tomato.live.user.entity.UserRole;
 import com.tomato.live.user.repository.UserRepository;
@@ -29,19 +30,22 @@ public class EvalActorsService {
     private final RestaurantRepository restaurantRepository;
     private final PasswordEncoder passwordEncoder;
     private final AuthService authService;
+    private final RiderLocationService riderLocationService;
 
     public EvalActorsService(
             UserRepository userRepository,
             RiderRepository riderRepository,
             RestaurantRepository restaurantRepository,
             PasswordEncoder passwordEncoder,
-            AuthService authService) {
+            AuthService authService,
+            RiderLocationService riderLocationService) {
 
         this.userRepository = userRepository;
         this.riderRepository = riderRepository;
         this.restaurantRepository = restaurantRepository;
         this.passwordEncoder = passwordEncoder;
         this.authService = authService;
+        this.riderLocationService = riderLocationService;
     }
 
     @Transactional
@@ -56,7 +60,11 @@ public class EvalActorsService {
 
         for (int i = 0; i < request.riders(); i++) {
 
-            User user = createUser(UserRole.RIDER, "Eval Rider " + (i + 1));
+            User user = createUser(
+                    UserRole.RIDER,
+                    "Eval Rider " + (i + 1)
+            );
+
             userRepository.saveAndFlush(user);
 
             Rider rider = new Rider(
@@ -67,6 +75,12 @@ public class EvalActorsService {
             );
 
             riderRepository.save(rider);
+
+            riderLocationService.seedLocationAfterCommit(
+                    user.getId(),
+                    lat,
+                    lng
+            );
 
             AuthResponse auth = authService.generateAuthResponse(user);
 
@@ -126,7 +140,9 @@ public class EvalActorsService {
     private User createUser(UserRole role, String name) {
 
         UUID id = UUID.randomUUID();
-        String uniqueEmail = "eval-" + role.name().toLowerCase()
+
+        String uniqueEmail = "eval-"
+                + role.name().toLowerCase()
                 + "-" + id + "@tomato-live.test";
 
         String randomPassword = UUID.randomUUID().toString();

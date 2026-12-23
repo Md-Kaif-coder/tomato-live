@@ -76,6 +76,10 @@ public class OrderStatusService {
 
                 updatedRows = orderRepository.markOrderDelivered(
                         orderId, actorId);
+
+                if (updatedRows == 1) {
+                    releaseRiderCapacity(order.getRiderId());
+                }
             }
 
             case CANCELLED -> {
@@ -108,10 +112,53 @@ public class OrderStatusService {
                 targetStatus.name()
         );
 
+        // READY order enters the transactional dispatch outbox.
+        if (targetStatus == OrderStatus.READY) {
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO dispatch_outbox
+                        (order_id, event_type, status, available_at)
+                    VALUES (?, 'ORDER_READY', 'PENDING', NOW())
+                    ON CONFLICT (order_id, event_type)
+                    DO UPDATE SET
+                        status = 'PENDING',
+                        available_at = NOW(),
+                        published_at = NULL,
+                        last_error = NULL
+                    """,
+                    orderId
+            );
+        }
+
         return new UpdateOrderStatusResponse(
                 orderId,
                 targetStatus.name()
         );
+    }
+
+    /**
+     * Releases one active order slot after successful delivery.
+     * This executes inside the same transaction as the order update.
+     */
+    private void releaseRiderCapacity(UUID riderId) {
+
+        int updatedRows = jdbcTemplate.update(
+                """
+                UPDATE riders
+                SET active_orders = active_orders - 1,
+                    is_available =
+                        (active_orders - 1 + reserved_orders < capacity)
+                WHERE id = ?
+                  AND active_orders > 0
+                """,
+                riderId
+        );
+
+        if (updatedRows != 1) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    "Rider active-order capacity could not be released");
+        }
     }
 
     private void requireRole(UserRole actual, UserRole expected) {

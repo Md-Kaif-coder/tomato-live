@@ -10,6 +10,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 import com.tomato.live.rider.dto.UpdateRiderLocationResponse;
@@ -17,8 +19,8 @@ import com.tomato.live.rider.dto.UpdateRiderLocationResponse;
 @Service
 public class RiderLocationService {
 
-    private static final String RIDER_GEO_KEY = "riders:locations";
-    private static final String RIDER_LAST_SEEN_KEY = "riders:last-seen";
+    public static final String RIDER_GEO_KEY = "riders:locations";
+    public static final String RIDER_LAST_SEEN_KEY = "riders:last-seen";
 
     private static final long OFFLINE_THRESHOLD_MS = 60_000;
 
@@ -56,18 +58,55 @@ public class RiderLocationService {
                     "Rider not found");
         }
 
+        writeLocationToRedis(riderKey, lat, lng, now);
+
+        return new UpdateRiderLocationResponse(
+                riderId, lat, lng, true, now);
+    }
+
+    public void seedLocationAfterCommit(
+            UUID riderId,
+            double lat,
+            double lng) {
+
+        Runnable seed = () -> writeLocationToRedis(
+                riderId.toString(),
+                lat,
+                lng,
+                OffsetDateTime.now()
+        );
+
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(
+                    new TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            seed.run();
+                        }
+                    }
+            );
+        } else {
+            seed.run();
+        }
+    }
+
+    private void writeLocationToRedis(
+            String riderKey,
+            double lat,
+            double lng,
+            OffsetDateTime timestamp) {
+
         redisTemplate.opsForGeo().add(
                 RIDER_GEO_KEY,
                 new Point(lng, lat),
-                riderKey);
+                riderKey
+        );
 
         redisTemplate.opsForZSet().add(
                 RIDER_LAST_SEEN_KEY,
                 riderKey,
-                now.toInstant().toEpochMilli());
-
-        return new UpdateRiderLocationResponse(
-                riderId, lat, lng, true, now);
+                timestamp.toInstant().toEpochMilli()
+        );
     }
 
     public boolean isRiderOnline(UUID riderId) {
@@ -79,8 +118,7 @@ public class RiderLocationService {
             return false;
         }
 
-        long currentTime = System.currentTimeMillis();
-
-        return currentTime - lastSeen <= OFFLINE_THRESHOLD_MS;
+        return System.currentTimeMillis() - lastSeen
+                <= OFFLINE_THRESHOLD_MS;
     }
 }

@@ -10,6 +10,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import java.util.List;
 import java.util.UUID;
+
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 
@@ -43,8 +44,9 @@ class OrderIntegrationTests {
 
     @Autowired
     private MockMvc mockMvc;
+
     @PersistenceContext
-private EntityManager entityManager;
+    private EntityManager entityManager;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -202,24 +204,55 @@ private EntityManager entityManager;
         );
     }
 
-  private void assignRiderToOrder(UUID orderId, UUID riderId) {
+    /**
+     * Test fixture for an already accepted dispatch assignment.
+     *
+     * Mirrors the capacity accounting performed by the real
+     * dispatch acceptance flow:
+     * - one active slot is allocated to the rider;
+     * - the order is assigned to that rider.
+     *
+     * Both changes participate in the test transaction.
+     */
+    private void assignRiderToOrder(UUID orderId, UUID riderId) {
 
-    // Flush pending JPA changes before direct JDBC update.
-    entityManager.flush();
+        entityManager.flush();
 
-    jdbcTemplate.update(
-            """
-            UPDATE orders
-            SET rider_id = ?
-            WHERE id = ?
-            """,
-            riderId,
-            orderId
-    );
+        int riderUpdated = jdbcTemplate.update(
+                """
+                UPDATE riders
+                SET active_orders = active_orders + 1
+                WHERE id = ?
+                  AND active_orders + reserved_orders < capacity
+                """,
+                riderId
+        );
 
-    // Remove stale Order entities from JPA first-level cache.
-    entityManager.clear();
-}
+        if (riderUpdated != 1) {
+            throw new IllegalStateException(
+                    "Test fixture could not allocate rider capacity"
+            );
+        }
+
+        int orderUpdated = jdbcTemplate.update(
+                """
+                UPDATE orders
+                SET rider_id = ?
+                WHERE id = ?
+                  AND rider_id IS NULL
+                """,
+                riderId,
+                orderId
+        );
+
+        if (orderUpdated != 1) {
+            throw new IllegalStateException(
+                    "Test fixture could not assign rider to order"
+            );
+        }
+
+        entityManager.clear();
+    }
 
     @Test
     void shouldCreateOrderAndPersistItems() throws Exception {
@@ -460,7 +493,7 @@ private EntityManager entityManager;
         UUID orderId = createTestOrder(actors);
 
         // Payment is marked PAID directly in test DB.
-        // Actual payment webhook will be tested in M6.
+        // Actual payment webhook is tested in M6.
         markOrderPaid(orderId);
 
         // PLACED -> ACCEPTED
@@ -479,8 +512,7 @@ private EntityManager entityManager;
                 200
         );
 
-        // Rider assignment is set up as a test fixture.
-        // Actual dispatch assignment will be implemented in M4.
+        // Test fixture simulates a successful dispatch assignment.
         assignRiderToOrder(orderId, actors.riderId());
 
         // READY -> PICKED_UP
@@ -504,6 +536,19 @@ private EntityManager entityManager;
                                 "Bearer " + actors.customerToken()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("DELIVERED"));
+
+        // Verify rider capacity was released after delivery.
+        Integer activeOrders = jdbcTemplate.queryForObject(
+                """
+                SELECT active_orders
+                FROM riders
+                WHERE id = ?
+                """,
+                Integer.class,
+                actors.riderId()
+        );
+
+        assertEquals(0, activeOrders);
 
         List<String> history = jdbcTemplate.queryForList(
                 """
@@ -545,17 +590,31 @@ private EntityManager entityManager;
         );
     }
 
-
-@Test
+   @Test
 void illegalTransitionShouldReturn409() throws Exception {
 
     TestActors actors = createActors();
     UUID orderId = createTestOrder(actors);
 
-    // Assign rider so ownership check passes.
-    assignRiderToOrder(orderId, actors.riderId());
+    // Flush pending JPA changes before direct JDBC update.
+    entityManager.flush();
 
-    // Rider owns the order, but PLACED -> DELIVERED is illegal.
+    // Set rider ownership only.
+    // Capacity allocation is not required for this illegal transition test.
+    jdbcTemplate.update(
+            """
+            UPDATE orders
+            SET rider_id = ?
+            WHERE id = ?
+            """,
+            actors.riderId(),
+            orderId
+    );
+
+    // Clear stale JPA entities so the service reads updated rider_id.
+    entityManager.clear();
+
+    // Ownership passes, but PLACED -> DELIVERED is an illegal transition.
     updateOrderStatus(
             orderId,
             actors.riderToken(),
@@ -563,7 +622,6 @@ void illegalTransitionShouldReturn409() throws Exception {
             409
     );
 }
-
 
     @Test
     void paidOrderShouldNotBeCancelled() throws Exception {
