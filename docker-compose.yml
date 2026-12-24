@@ -45,6 +45,7 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/tomato_live
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
       DB_USERNAME: tomato
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
       DB_PASSWORD: ${DB_PASSWORD}
       REDIS_HOST: redis
       REDIS_PORT: 6379
