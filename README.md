@@ -2,455 +2,602 @@
 
 # 🍅 Tomato Live
 
-### Real-time food order dispatch and live tracking backend
+### Real-Time Food Order Dispatch & Live Tracking Backend
 
-*The nearest free rider gets the order in seconds. No order goes to two riders. No rider carries more than they can handle. The customer watches the rider move live.*
+**From restaurant-ready to rider-assigned — reliably, asynchronously, and without double bookings.**
 
-![Java](https://img.shields.io/badge/Java-21-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white)
-![Spring Boot](https://img.shields.io/badge/Spring_Boot-4.0-6DB33F?style=for-the-badge&logo=springboot&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
-![Redis](https://img.shields.io/badge/Redis-8-DC382D?style=for-the-badge&logo=redis&logoColor=white)
-![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
-![AWS](https://img.shields.io/badge/AWS-EC2-FF9900?style=for-the-badge&logo=amazonaws&logoColor=white)
+[![Java](https://img.shields.io/badge/Java-21-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white)](https://www.oracle.com/java/)
+[![Spring Boot](https://img.shields.io/badge/Spring_Boot-4-6DB33F?style=for-the-badge&logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Redis](https://img.shields.io/badge/Redis-8-DC382D?style=for-the-badge&logo=redis&logoColor=white)](https://redis.io/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/)
+[![AWS](https://img.shields.io/badge/AWS-EC2-FF9900?style=for-the-badge&logo=amazonaws&logoColor=white)](https://aws.amazon.com/ec2/)
 
-**[Live API](YOUR_LIVE_URL)** · **[Swagger Docs](YOUR_LIVE_URL/docs)** · **[Architecture](ARCHITECTURE.md)**
+**[Live API](YOUR_LIVE_URL)** · **[GitHub Repository](https://github.com/Md-Kaif-coder/tomato-live)** · **[Swagger UI](#-api-reference)** · **[Quick Start](#-quick-start)**
 
-*Built solo for AccioJob India AI Open, Round 2.*
+*Built for AccioJob India AI Open — Round 2, Backend Software Engineer Build.*
 
 </div>
 
 ---
 
-## Table of contents
+## 📌 Table of Contents
 
-- [The problem](#the-problem)
-- [Feature status](#feature-status)
-- [Architecture](#architecture)
-- [How dispatch stays correct under concurrency](#how-dispatch-stays-correct-under-concurrency)
-- [Order lifecycle](#order-lifecycle)
-- [Data model](#data-model)
-- [API reference](#api-reference)
-- [Quick start](#quick-start)
-- [Try it in 2 minutes](#try-it-in-2-minutes)
-- [Payment webhook](#payment-webhook)
-- [Live tracking (SSE)](#live-tracking-sse)
-- [Testing](#testing)
-- [Project structure](#project-structure)
-- [Design decisions and trade-offs](#design-decisions-and-trade-offs)
-- [AI usage log](#ai-usage-log)
-- [Known limitations](#known-limitations)
+- [Overview](#-overview)
+- [What the System Delivers](#-what-the-system-delivers)
+- [Feature Modules and Status](#-feature-modules-and-status)
+- [Architecture](#-architecture)
+- [Dispatch Reliability & Concurrency](#-dispatch-reliability--concurrency)
+- [Order Lifecycle](#-order-lifecycle)
+- [Technology Stack](#-technology-stack)
+- [API Reference](#-api-reference)
+- [Quick Start](#-quick-start)
+- [Configuration](#-configuration)
+- [Try the Evaluator Flow](#-try-the-evaluator-flow)
+- [Test Logins](#-test-logins)
+- [Payment Webhook Security](#-payment-webhook-security)
+- [Live Order Tracking](#-live-order-tracking)
+- [Testing & Verification](#-testing--verification)
+- [Project Structure](#-project-structure)
+- [Engineering Decisions](#-engineering-decisions)
+- [Known Trade-offs](#-known-trade-offs)
+- [AI Usage Log](#-ai-usage-log)
 
 ---
 
-## The problem
+## 🎯 Overview
 
-Tomato does around **50,000 orders a day in one city**. When food is ready:
+Tomato Live is a backend system for a high-throughput, single-city food-delivery platform handling a target scale of **50,000 orders per day**.
 
-| Requirement | What this backend does |
+The core engineering challenge is not simply creating an order. It is coordinating restaurants, customers, riders, payments, and live tracking while multiple requests and background workers may act on the same data at the same time.
+
+Tomato Live is designed around a few non-negotiable invariants:
+
+- An order must not be assigned to multiple riders.
+- A rider must never be assigned beyond their delivery capacity.
+- A timed-out or abandoned offer must release its reservation.
+- Retried requests and repeated payment webhooks must not create duplicate effects.
+- Customers should receive tracking updates based on persisted order and rider data.
+
+The application is implemented as a **modular monolith**. PostgreSQL is the system of record; Redis supports fast location lookups and asynchronous dispatch delivery.
+
+## ⚡ What the System Delivers
+
+| Challenge | Implementation |
 |---|---|
-| Nearest free rider is assigned within seconds | Async dispatch worker, Redis GEO search |
-| No order goes to two riders | Database-enforced single live offer per order |
-| No rider exceeds capacity | Atomic capacity reservation plus a CHECK constraint |
-| Customers see the rider move live, with an ETA | Server-Sent Events, ETA recomputed on each location ping |
-| Payments cannot be forged or replayed | HMAC-SHA256 signature, timestamp window, event-id dedupe |
-| Support answers must be true | AI answers only from tool calls on real order data |
+| Create orders safely under client retries | `Idempotency-Key` support backed by PostgreSQL |
+| Dispatch without blocking the order-status API | Transactional dispatch outbox and Redis Stream worker |
+| Find nearby available riders | Redis GEO location search with last-seen filtering |
+| Prevent duplicate assignments | Database locking, guarded updates, and offer constraints |
+| Enforce rider capacity | Atomic reservation and release operations |
+| Recover from expired or missed dispatch attempts | Offer-expiry processing and READY-order recovery |
+| Process payment notifications safely | HMAC-SHA256 verification, timestamp validation, and event deduplication |
+| Stream order progress | Server-Sent Events (SSE) |
+| Answer order-related support questions | Tool-grounded support workflow and delay classification |
 
 ---
 
-## Feature status
+## 🧩 Feature Modules and Status
 
-> Honest status. A ✅ means it works on the **live deployment**, not just locally.
+| Module | Responsibility | Implementation | Implemented | Live verified |
+|---|---|---|:---:|:---:|
+| **M1 — Authentication** | Registration, login, JWT authentication, role-based access | Spring Security | ✅ | ⬜ |
+| **M2 — Order Management** | Order creation, idempotency, status lifecycle, ownership checks | Spring Boot + PostgreSQL | ✅ | ⬜ |
+| **M3 — Rider Location** | Rider location ingestion and fast geo lookup | PostgreSQL + Redis GEO | ✅ | ⬜ |
+| **M4 — Dispatch Engine** | Asynchronous dispatch, rider offers, capacity reservation, retries | Redis Streams + PostgreSQL | ✅ | ⬜ |
+| **M5 — Live Tracking** | Tracking snapshots, status/location events, ETA support, SSE | Spring events + SSE | ✅ | ⬜ |
+| **M6 — Payment Processing** | Signed webhook verification and idempotent payment processing | HMAC-SHA256 + PostgreSQL | ✅ | ⬜ |
+| **M7 — Customer Support** | Support tools, order-context retrieval, delay classification | Spring services + optional Gemini integration | ✅ | ⬜ |
+| **G1 — Race tests** | Concurrent dispatch integration tests | JUnit + Spring Boot Test | ✅ | n/a |
+| **G2 — Simulator** | 100 riders, 300 orders dispatch simulation | Load script | ✅ | ⬜ |
 
-| Module | Scope | Status |
-|---|---|---|
-| **M1** Auth and roles | JWT, 4 roles, validation, one error format | ✅ |
-| **M2** Orders | State machine, `Idempotency-Key`, ownership checks | ⬜ update |
-| **M3** Rider location | Redis GEO pings, 60 s offline detection | ⬜ update |
-| **M4** Dispatch | Queue worker, 30 s offers, race safety | ⬜ update |
-| **M5** Live tracking | SSE stream, status events, updating ETA | ⬜ update |
-| **M6** Payments | Signed webhook, replay protection | ⬜ update |
-| **M7** AI support | Tool-grounded answers, delay classification | ⬜ update |
-| **G1** Race tests | Concurrent dispatch integration tests | ⬜ update |
-| **G2** Simulator | 200 orders and 100 moving riders | ⬜ update |
-| Eval hooks | `/api/eval/actors`, `/api/riders/:id/offers` | ✅ actors / ⬜ offers |
-| OpenAPI | `/docs` | ✅ |
-| Deployment | AWS EC2, Docker Compose | ✅ |
-
-Legend: ✅ done and verified live · 🟡 partial · ⬜ not done
+> **Implemented** means the feature is coded and passes automated tests. **Live verified** means it was exercised against the public deployment of the latest commit.
 
 ---
 
-## Architecture
+## 🏗️ Architecture
 
-One deployable Spring Boot application split into clear modules. PostgreSQL is the **source of truth**. Redis is used only for speed: rider locations and the dispatch queue.
+Tomato Live uses a **modular monolith**: one Spring Boot application with clear domain boundaries and a separately scheduled/consumed background dispatch workflow.
 
 ```mermaid
 flowchart LR
-    C[Customer app] -->|REST| API
-    RS[Restaurant] -->|REST| API
-    RD[Rider app] -->|location ping every 5s| API
-    PP[Payment provider] -->|signed webhook| API
+    C[Customer] --> API[Spring Boot REST API]
+    R[Restaurant] --> API
+    D[Rider App] --> API
+    P[Payment Provider] -->|Signed webhook| API
 
-    subgraph APP[Tomato Live - Spring Boot]
-        API[REST API and Security]
-        DW[Dispatch worker]
-        EX[Offer expiry job]
-        SW[Recovery sweeper]
-        SSE[SSE gateway]
-        AI[AI support tools]
+    subgraph APP[Tomato Live Application]
+        API --> SEC[JWT & Role Security]
+        API --> ORD[Order Management]
+        API --> LOC[Rider Location]
+        API --> TRK[Tracking & SSE]
+        API --> SUP[AI Support]
+        ORD --> OUT[Transactional Outbox]
+        OUT --> PUB[Outbox Publisher]
+        PUB --> STREAM[Redis Stream]
+        STREAM --> WORK[Dispatch Worker]
+        WORK --> OFFER[Offer & Capacity Management]
+        JOBS[Expiry & Recovery Schedulers] --> OFFER
     end
 
-    API --> PG[(PostgreSQL 17<br/>orders, riders, offers,<br/>payments, idempotency)]
-    API --> RG[(Redis 8<br/>GEO + last seen)]
-    API -->|XADD| ST[(Redis Stream<br/>dispatch jobs)]
-    ST --> DW
-    DW --> RG
-    DW --> PG
-    EX --> PG
-    SW --> PG
-    SW --> ST
-    API --> SSE
-    SSE -->|live events| C
-    AI --> PG
-    AI --> RG
+    ORD --> PG[(PostgreSQL)]
+    LOC --> PG
+    LOC --> GEO[(Redis GEO)]
+    TRK --> PG
+    TRK --> GEO
+    OFFER --> PG
+    SUP --> PG
+    SUP --> GEO
+    STREAM --> WORK
+    TRK -->|SSE events| C
 ```
 
-**Why this split**
+### Data ownership
 
-- **Dispatch never runs inside an HTTP request.** The READY transition only commits and enqueues a job.
-- **Location pings never touch PostgreSQL.** 100 riders pinging every 5 seconds is a Redis write, not a database write.
-- **Correctness lives in the database,** not in application-side counting.
+- **PostgreSQL — source of truth:** users, orders, order items, rider capacity, offers, payments, status history, idempotency records, and dispatch outbox records.
+- **Redis — fast operational data:** rider GEO indexes, last-seen tracking, and dispatch stream messages.
+- **Spring Boot — application boundary:** authentication, validation, domain rules, transactions, APIs, and background processing.
+
+### Dispatch is asynchronous
+
+When an order becomes `READY`, the application records the dispatch event in the database transaction through the outbox. A publisher forwards pending events to Redis Streams, where the dispatch worker consumes them. This keeps rider-search and offer creation out of the customer/restaurant HTTP request path.
+
+### Rider location flow
+
+Rider location updates are persisted to PostgreSQL and mirrored into Redis GEO/last-seen indexes. After-commit events are used to notify the tracking workflow, avoiding publication of tracking updates for a transaction that later rolls back.
 
 ---
 
-## How dispatch stays correct under concurrency
+## 🔒 Dispatch Reliability & Concurrency
 
-This is the heart of the project.
+Dispatch is the most concurrency-sensitive part of the system. Multiple workers, riders, and retry jobs can contend for the same order or rider.
+
+The implementation combines database transactions, row-level locks, guarded updates, and uniqueness constraints.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant R as Restaurant
-    participant A as API
-    participant P as PostgreSQL
-    participant S as Redis Stream
-    participant W as Dispatch worker
-    participant G as Redis GEO
-    participant D as Rider
+    participant Restaurant
+    participant API
+    participant DB as PostgreSQL
+    participant Outbox
+    participant Redis as Redis Stream
+    participant Worker
+    participant Rider
 
-    R->>A: status = READY
-    A->>P: conditional UPDATE (READY only if ACCEPTED)
-    A->>S: enqueue dispatch job
-    S->>W: job delivered
-    W->>G: GEOSEARCH nearest online riders
-    W->>P: atomic reserve (only if free capacity)
-    W->>P: INSERT offer, expires in 30 s
-    D->>A: accept offer
-    A->>P: one transaction: offer to ACCEPTED, order gets rider, reserved minus 1, active plus 1
-    A-->>D: assigned
+    Restaurant->>API: Mark order READY
+    API->>DB: Validate transition + write outbox event
+    DB-->>API: Commit transaction
+    Outbox->>Redis: Publish dispatch event
+    Redis->>Worker: Deliver stream message
+    Worker->>DB: Lock and validate order
+    Worker->>Redis: Find nearby online riders
+    Worker->>DB: Reserve capacity + create offer
+    Rider->>API: Accept offer
+    API->>DB: Lock order/offer and assign atomically
+    DB-->>API: Commit one assignment
+    API-->>Rider: Acceptance result
 ```
 
-| Guarantee | How it is enforced |
+### Correctness mechanisms
+
+| Invariant | Protection |
 |---|---|
-| **One rider per order** | Partial unique index `uq_one_live_offer_per_order` allows a single `PENDING` or `ACCEPTED` offer per order, plus `UPDATE orders SET rider_id = ? WHERE rider_id IS NULL` |
-| **Rider never over capacity** | `UPDATE riders SET reserved_orders = reserved_orders + 1 WHERE id = ? AND active_orders + reserved_orders < capacity`, backed by the `rider_load_ok` CHECK constraint |
-| **Late accept is rejected** | Accept runs `... WHERE status = 'PENDING' AND expires_at > now()`; zero rows updated returns `409` |
-| **Expired offers move on** | Expiry job picks expired offers with `FOR UPDATE SKIP LOCKED`, releases the reservation, re-enqueues the order |
-| **Lost queue message is recovered** | A sweeper re-enqueues `READY` orders that have no live offer |
-| **Duplicate order requests** | Primary key `(customer_id, idem_key)` on `idempotency_keys` |
-| **Replayed webhooks** | Primary key `event_id` on `webhook_events` |
-| **Offline riders get nothing** | Last-seen older than 60 s is treated as offline |
+| One active assignment per order | Order-level locking, live-offer checks, guarded assignment, and database constraints |
+| No rider over capacity | Atomic capacity reservation with a database capacity constraint |
+| No accepting an expired offer | Offer status and expiry are rechecked during acceptance |
+| Expired offer releases reserved capacity | Expiry processing locks and updates the relevant records transactionally |
+| Dispatch can recover after missed work | Outbox publishing and READY-order recovery |
+| Duplicate stream delivery is safe | Worker revalidates current database state before creating an offer |
+| Duplicate order submission is safe | Customer-scoped idempotency key |
+| Replayed payment event is safe | Unique webhook event ID and payload consistency checks |
+
+**Important:** Redis accelerates dispatch; it does not decide whether an order assignment is valid. PostgreSQL transactions and constraints enforce the critical invariants.
 
 ---
 
-## Order lifecycle
+## 🔄 Order Lifecycle
+
+The order lifecycle is controlled by validated status transitions. Invalid transitions are rejected, and successful changes are recorded in order status history.
 
 ```mermaid
 stateDiagram-v2
     [*] --> PLACED
-    PLACED --> ACCEPTED: payment confirmed and restaurant accepts
-    ACCEPTED --> READY: restaurant marks ready
-    READY --> PICKED_UP: assigned rider picks up
-    PICKED_UP --> DELIVERED: assigned rider delivers
+    PLACED --> ACCEPTED
+    ACCEPTED --> READY
+    READY --> PICKED_UP
+    PICKED_UP --> DELIVERED
+
     PLACED --> CANCELLED
     ACCEPTED --> CANCELLED
     READY --> CANCELLED
+
     DELIVERED --> [*]
     CANCELLED --> [*]
 ```
 
-| Transition | Who may do it |
-|---|---|
-| `ACCEPTED`, `READY` | Restaurant that owns the order |
-| `PICKED_UP`, `DELIVERED` | The rider assigned to the order |
-| `CANCELLED` | Customer or restaurant before pickup, admin per policy |
-
-Every transition is a conditional update (`WHERE id = ? AND status = ?`), so two simultaneous requests cannot both win, and every change is written to `order_status_history`.
+Payment confirmation is checked before the restaurant can proceed with payment-dependent acceptance/ready transitions. Authorization and ownership rules are applied by the order services and secured endpoints.
 
 ---
 
-## Data model
+## 🛠️ Technology Stack
 
-```mermaid
-erDiagram
-    USERS ||--o| RESTAURANTS : "is"
-    USERS ||--o| RIDERS : "is"
-    USERS ||--o{ ORDERS : places
-    RESTAURANTS ||--o{ ORDERS : receives
-    RIDERS ||--o{ ORDERS : delivers
-    ORDERS ||--|{ ORDER_ITEMS : contains
-    ORDERS ||--o{ ORDER_STATUS_HISTORY : tracks
-    ORDERS ||--o{ DISPATCH_OFFERS : generates
-    RIDERS ||--o{ DISPATCH_OFFERS : receives
-    ORDERS ||--o{ PAYMENTS : has
-    USERS ||--o{ IDEMPOTENCY_KEYS : owns
-    IDEMPOTENCY_KEYS }o--|| ORDERS : resolves_to
-    WEBHOOK_EVENTS {
-        string event_id PK
-    }
-    RIDERS {
-        int capacity
-        int active_orders
-        int reserved_orders
-    }
-    DISPATCH_OFFERS {
-        string status
-        timestamptz expires_at
-    }
+| Layer | Technology | Usage |
+|---|---|---|
+| Language | Java 21 | Backend implementation |
+| Framework | Spring Boot 4 | REST APIs and application services |
+| Security | Spring Security + JWT | Authentication and authorization |
+| Relational database | PostgreSQL 17 | Durable state and transactional guarantees |
+| Cache / geo / queue | Redis 8 | GEO indexes, last-seen data, Redis Streams |
+| Database migrations | Flyway | Versioned schema management |
+| API documentation | Springdoc OpenAPI | Swagger UI and OpenAPI JSON |
+| Live updates | Server-Sent Events | Order tracking stream |
+| Containerization | Docker + Compose | Reproducible local/deployment environment |
+| Cloud target | AWS EC2 | Application hosting |
+
+---
+
+## 🔌 API Reference
+
+Interactive API documentation is exposed by the running application:
+
+- Swagger UI: `http://localhost:8080/docs`
+- OpenAPI JSON: `http://localhost:8080/v3/api-docs`
+
+### Main endpoints
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/api/auth/register` | Register an account |
+| `POST` | `/api/auth/login` | Authenticate and obtain a JWT |
+| `POST` | `/api/orders` | Create an order; send `Idempotency-Key` |
+| `GET` | `/api/orders/{id}` | Retrieve order details |
+| `POST` | `/api/orders/{id}/status` | Request an order status transition |
+| `POST` | `/api/riders/{id}/location` | Submit a rider location update |
+| `GET` | `/api/riders/{id}/offers` | Retrieve rider offers |
+| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | Accept a rider offer |
+| `GET` | `/api/orders/{id}/track` | Subscribe to order tracking via SSE |
+| `POST` | `/api/payments/webhook` | Receive a signed payment event |
+| `POST` | `/api/support/ask` | Ask the customer-support endpoint |
+| `POST` | `/api/eval/actors` | Create evaluator actors when enabled |
+| `GET` | `/actuator/health` | Application health check |
+
+Protected endpoints require:
+
+```http
+Authorization: Bearer <JWT>
 ```
 
-Schema is managed by Flyway (`V1` initial schema, `V2` relaxes the offer-expiry check so late-accept can be tested).
+Order creation requires an idempotency key:
 
----
+```http
+Idempotency-Key: <unique-client-generated-key>
+```
 
-## API reference
+### Error response
 
-Full interactive docs: **`/docs`** (OpenAPI JSON at `/v3/api-docs`).
-
-| Method | Endpoint | Role | Purpose |
-|---|---|---|---|
-| POST | `/api/auth/register` | public | Register |
-| POST | `/api/auth/login` | public | Login, returns JWT |
-| POST | `/api/orders` | customer | Create order (`Idempotency-Key` header) |
-| GET | `/api/orders/{id}` | owner or admin | Order details |
-| POST | `/api/orders/{id}/status` | restaurant / rider | Move through the state machine |
-| POST | `/api/riders/{id}/location` | rider | Location ping |
-| GET | `/api/riders/{id}/offers` | rider | Pending offers |
-| POST | `/api/riders/{id}/offers/{offerId}/accept` | rider | Accept an offer |
-| GET | `/api/orders/{id}/track` | customer / admin | SSE live tracking |
-| POST | `/api/payments/webhook` | signature | Payment events |
-| POST | `/api/support/ask` | customer | AI support |
-| POST | `/api/eval/actors` | flag | Test actors (needs `EVAL_ENABLED=true`) |
-| GET | `/actuator/health` | public | Health |
-
-**Error format (same everywhere):**
+The application uses a consistent structured error response. A representative response is:
 
 ```json
 {
-  "error": { "code": "VALIDATION_ERROR", "message": "Invalid request", "details": {} },
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Invalid request",
+    "details": {}
+  },
   "timestamp": "2026-12-24T09:00:00Z",
   "path": "/api/orders"
 }
 ```
 
+The exact error code and details depend on the failure.
+
 ---
 
-## Quick start
+## 🚀 Quick Start
 
-**Prerequisites:** Docker and Docker Compose. (Java 21 and Maven only if you run outside Docker.)
+### Prerequisites
+
+- Docker Engine
+- Docker Compose
+- Git
+
+For running outside Docker, install Java 21 and Maven 3.9+ and provide PostgreSQL 17 and Redis 8.
+
+### 1. Clone the repository
 
 ```bash
 git clone https://github.com/Md-Kaif-coder/tomato-live.git
 cd tomato-live
-cp .env.example .env        # then fill in the values below
+```
+
+### 2. Create the environment file
+
+Copy `.env.example` to `.env` and fill in the values:
+
+```env
+DB_PASSWORD=replace_with_a_strong_database_password
+JWT_SECRET_BASE64=replace_with_a_base64_secret
+WEBHOOK_SECRET=whsec_aiopen_r2_test
+EVAL_ENABLED=false
+GEMINI_API_KEY=
+```
+
+Generate a Base64-encoded JWT secret with:
+
+```bash
+openssl rand -base64 48
+```
+
+Keep `.env` private. Do not commit secrets to Git.
+
+### 3. Build and start the application
+
+```bash
 docker compose up -d --build
+```
+
+### 4. Check container status
+
+```bash
+docker compose ps
+```
+
+### 5. Check application health
+
+```bash
 curl http://localhost:8080/actuator/health
 ```
 
-Expected: `{"groups":["liveness","readiness"],"status":"UP"}`
-
-### Environment variables
-
-| Variable | Required | Description |
-|---|---|---|
-| `DB_PASSWORD` | yes | PostgreSQL password |
-| `JWT_SECRET_BASE64` | yes | Base64 secret, at least 32 bytes. Generate: `openssl rand -base64 48` |
-| `WEBHOOK_SECRET` | yes | Payment webhook secret. Evaluator value: `whsec_aiopen_r2_test` |
-| `EVAL_ENABLED` | no | `true` exposes `/api/eval/actors`. Default `false` |
-| `GEMINI_API_KEY` | no | Enables LLM phrasing for support answers. Without it, template answers are used |
-
-Never commit `.env`. Only `.env.example` is in the repo.
-
----
-
-## Try it in 2 minutes
-
-**1. Create test actors** (needs `EVAL_ENABLED=true`):
-
-```bash
-curl -s -X POST http://localhost:8080/api/eval/actors \
-  -H "Content-Type: application/json" \
-  -d '{"riders":3,"restaurants":1,"customers":1,"near":{"lat":28.6139,"lng":77.2090},"rider_capacity":2}'
-```
-
-The response contains each actor's `id` and a ready-to-use JWT `token`.
-
-**2. Use a token:**
-
-```bash
-curl -H "Authorization: Bearer <token>" http://localhost:8080/api/orders/<order-id>
-```
-
-**3. Check authorization works:** a request without a token returns `401`, and a rider token on a customer-only endpoint returns `403`.
-
-### Test logins
-
-| Role | How to get one |
-|---|---|
-| Customer / Restaurant / Rider | `POST /api/eval/actors` (returns tokens) or `POST /api/auth/register` |
-| Admin | Register with role `ADMIN` or create via the eval endpoint |
-
----
-
-## Payment webhook
-
-`POST /api/payments/webhook`
+Open Swagger UI:
 
 ```text
-X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>
+http://localhost:8080/docs
 ```
 
-- Signature is computed over the **raw bytes** of the body, compared in constant time.
-- Timestamps outside the allowed window are rejected (stops replays of old events).
-- `event_id` is stored once; a repeated event returns success without changing state.
-- The amount must match the order total.
-- An order can only be accepted after its payment has succeeded.
-
-**Sign and send a test event:**
+### Stop the application
 
 ```bash
-BODY='{"id":"evt_1001","type":"payment.succeeded","data":{"order_id":"<order-id>","amount":499.00}}'
-T=$(date +%s)
-SIG=$(printf '%s.%s' "$T" "$BODY" | openssl dgst -sha256 -hmac "whsec_aiopen_r2_test" | sed 's/^.* //')
+docker compose down
+```
 
-curl -X POST http://localhost:8080/api/payments/webhook \
+This stops and removes containers but preserves named database and Redis volumes. **Do not use `docker compose down -v` if you need to retain local data.**
+
+---
+
+## ⚙️ Configuration
+
+| Variable | Required | Purpose |
+|---|---:|---|
+| `DB_PASSWORD` | Yes | PostgreSQL password used by Compose and the application |
+| `JWT_SECRET_BASE64` | Yes | Base64-encoded JWT signing secret |
+| `WEBHOOK_SECRET` | Yes for webhook verification | HMAC secret; evaluator environment must use `whsec_aiopen_r2_test` |
+| `EVAL_ENABLED` | Optional | Enables evaluator actor creation; default is `false` |
+| `GEMINI_API_KEY` | Optional | API key for Gemini-backed support phrasing |
+| `GEMINI_MODEL` | Optional | Gemini model override |
+| `GEMINI_BASE_URL` | Optional | Gemini API base URL override |
+| `DB_URL` | Optional | JDBC URL override |
+| `DB_USERNAME` | Optional | Database username override |
+| `REDIS_HOST` | Optional | Redis hostname override |
+| `REDIS_PORT` | Optional | Redis port override |
+| `PORT` | Optional | Application HTTP port override |
+
+The Docker Compose service supplies the internal database and Redis hostnames. For the evaluator deployment, enable the evaluator endpoint and set the required webhook secret explicitly.
+
+---
+
+## 🧪 Try the Evaluator Flow
+
+The evaluator actor endpoint is disabled by default. Enable it in the environment:
+
+```env
+EVAL_ENABLED=true
+```
+
+Restart/recreate the application after changing environment variables:
+
+```bash
+docker compose up -d --build
+```
+
+Create test actors:
+
+```bash
+curl -X POST http://localhost:8080/api/eval/actors \
   -H "Content-Type: application/json" \
-  -H "X-Signature: t=$T,v1=$SIG" \
-  -d "$BODY"
+  -d '{
+    "riders": 3,
+    "restaurants": 1,
+    "customers": 1,
+    "near": {
+      "lat": 28.6139,
+      "lng": 77.2090
+    },
+    "rider_capacity": 2
+  }'
 ```
 
-| Case | Result |
-|---|---|
-| Valid signature | `200`, order marked paid |
-| Same event again | `200`, no second payment |
-| Wrong signature | `401` |
-| Old timestamp | rejected |
+The response provides the generated actor details and tokens. Use the relevant token as a Bearer token when calling protected endpoints.
+
+The evaluator-facing rider offers endpoint returns an `offers` collection containing offer and order identifiers.
 
 ---
 
-## Live tracking (SSE)
+## 🔑 Test Logins
 
-`GET /api/orders/{id}/track` with `Authorization: Bearer <customer token>`
+| Role | How to get credentials |
+|---|---|
+| Customer, Restaurant, Rider | Call `POST /api/eval/actors` (needs `EVAL_ENABLED=true`). The response contains each actor's `id` and a ready-to-use JWT `token`. |
+| Any role | Call `POST /api/auth/register`, then `POST /api/auth/login` to receive a JWT. |
+| Admin | Register or create an account with the `ADMIN` role. |
 
-```bash
-curl -N -H "Authorization: Bearer <token>" http://localhost:8080/api/orders/<order-id>/track
-```
-
-The stream pushes rider location, status changes and an updated ETA, with a heartbeat every 15 seconds to keep the connection alive.
-
-> ETA is an approximation: haversine distance divided by a configurable average speed. It does not use live traffic.
+Authorization quick check: a request without a token returns `401`, and a token with the wrong role (for example a rider token on a customer-only endpoint) returns `403`.
 
 ---
 
-## Testing
+## 💳 Payment Webhook Security
 
-```bash
-./mvnw clean verify
+Endpoint:
+
+```http
+POST /api/payments/webhook
 ```
 
-Planned and implemented test areas:
-
-| Area | What is verified |
-|---|---|
-| Authorization | 401 without token, 403 wrong role, access limited to the owner |
-| State machine | Illegal transitions rejected |
-| Idempotency | Same key sent in parallel creates exactly one order |
-| Dispatch races | Two riders accepting one offer: exactly one wins |
-| Capacity | One rider, many ready orders: never above capacity |
-| Webhook | Forged and replayed events rejected |
-| AI support | Answers come from tool results, never invented |
-
-**Load simulator:** run 100 simulated riders and 300 orders against the live URL, then check the invariants (zero double assignments, zero capacity violations).
-
-| Metric | Result |
-|---|---|
-| Double assignments | _fill after running the simulator_ |
-| Capacity violations | _fill after running the simulator_ |
-| Orders dispatched | _fill after running the simulator_ |
-
----
-
-## Project structure
+Expected signature header:
 
 ```text
-com.tomato.live
-├── auth          registration, login, JWT
-├── user          users and roles
-├── order         orders, items, state machine, idempotency
-├── rider         riders, capacity, location
-├── restaurant    restaurant profile
-├── dispatch      queue worker, offers, expiry, sweeper
-├── tracking      SSE gateway and ETA
-├── payment       webhook verification, payments
-├── support       AI support tools and delay classification
-├── eval          evaluator test actors
-├── config        security, JWT, beans
-└── common        shared error handling
+X-Signature: t=<unix_timestamp>,v1=<hex_hmac_sha256>
+```
+
+The HMAC-SHA256 signature is calculated over:
+
+```text
+<timestamp>.<raw_request_body>
+```
+
+The webhook handler:
+
+- Verifies the signature against the raw request bytes.
+- Uses constant-time signature comparison.
+- Rejects timestamps outside the accepted tolerance window.
+- Validates the event type and payload.
+- Deduplicates webhook events by event ID.
+- Rejects conflicting reuse of an event ID.
+- Locks the order and verifies the payment amount before recording payment success.
+
+For the challenge evaluator, configure:
+
+```env
+WEBHOOK_SECRET=whsec_aiopen_r2_test
+```
+
+Do not use the evaluator secret as a production secret.
+
+---
+
+## 📡 Live Order Tracking
+
+Endpoint:
+
+```http
+GET /api/orders/{id}/track
+```
+
+Tomato Live exposes order tracking through **Server-Sent Events (SSE)**. Authorized clients can subscribe to updates for an order.
+
+Example:
+
+```bash
+curl -N \
+  -H "Authorization: Bearer <JWT>" \
+  http://localhost:8080/api/orders/<order-id>/track
+```
+
+The tracking workflow uses persisted order/rider state and tracking events to provide current order status, rider-location information, and ETA-related updates.
+
+ETA is an estimate, not a traffic-aware navigation prediction. Actual arrival time can vary with road conditions and rider movement.
+
+---
+
+## ✅ Testing & Verification
+
+Run the automated test suite from the project root:
+
+```bash
+mvn test
+```
+
+The project has integration coverage across core workflows, including:
+
+| Area | Verification focus |
+|---|---|
+| Authentication & authorization | Protected routes, role restrictions, ownership checks |
+| Order management | Creation, idempotency, lifecycle transitions |
+| Rider location | Location persistence and tracking event flow |
+| Dispatch | Offer creation, expiry, retries, concurrency and capacity |
+| Payments | Signature validation, duplicate events, amount validation |
+| Support | Tool execution, order authorization, delay classification |
+| Tracking | Tracking snapshot and event delivery behavior |
+
+A previous full regression run completed with **94 tests passing and no failures/errors**. Subsequent tracking-event changes were separately verified with the targeted tracking tests (3/3 passing). Run the full suite again after the final code changes before treating that earlier full-suite result as the final release result.
+
+A dispatch simulation was also exercised with 100 riders, 300 orders, and 30 workers; the recorded run reported zero duplicate live assignments and zero rider-capacity violations.
+
+---
+
+## 📁 Project Structure
+
+```text
+src/
+├── main/
+│   ├── java/com/tomato/live/
+│   │   ├── auth/          # Registration, login and JWT
+│   │   ├── user/          # User accounts and roles
+│   │   ├── order/         # Orders, items, lifecycle and idempotency
+│   │   ├── rider/         # Rider profiles, capacity and location
+│   │   ├── restaurant/    # Restaurant profile and ownership
+│   │   ├── dispatch/      # Outbox, stream worker, offers and retries
+│   │   ├── tracking/      # Tracking snapshots, events and SSE
+│   │   ├── payment/       # Payment webhook verification and processing
+│   │   ├── support/       # Support tools and delay classification
+│   │   ├── eval/          # Evaluator actor endpoint
+│   │   ├── config/        # Security and application configuration
+│   │   └── common/        # Shared errors and common infrastructure
+│   └── resources/
+│       ├── db/migration/  # Flyway schema migrations
+│       └── application.properties
+└── test/
+    ├── java/              # Unit and integration tests
+    └── resources/         # Test configuration
 ```
 
 ---
 
-## Design decisions and trade-offs
+## 🧠 Engineering Decisions
 
-| Decision | Why | Trade-off |
-|---|---|---|
-| Modular monolith | One deployable, clear boundaries, easy to run for evaluators | Scaling is vertical until modules are split |
-| PostgreSQL as source of truth | Transactions and constraints give correctness | Higher latency than pure in-memory |
-| Redis only for location and queue | Fast writes at 5 s ping rate | Locations are lost if Redis loses data (riders re-ping within 5 s) |
-| Capacity enforced in the database | Race-proof, survives app bugs | Needs reserve and release on every exit path |
-| Recovery sweeper instead of an outbox table | Simple, covers crash between commit and enqueue | Small delay before a lost job is retried |
-| SSE instead of WebSocket | One-way updates, simple, proxy friendly | Not bidirectional |
-| Rule-based delay classification | Deterministic and explainable | Less flexible than a model |
-| LLM only phrases the answer | Facts come from tools, so no invented status | Answer style depends on the model |
-
-Deeper write-up and diagrams: **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+| Decision | Why it was chosen |
+|---|---|
+| Modular monolith | Keeps deployment and operations simple while preserving domain boundaries |
+| PostgreSQL as source of truth | Transactions, row locks, indexes, and constraints protect critical invariants |
+| Redis for geo and stream workloads | Efficient location lookup and asynchronous dispatch delivery |
+| Transactional outbox | Prevents the database state change and dispatch-event record from drifting apart |
+| Database-side capacity reservation | Prevents concurrent workers from overbooking a rider |
+| Redis Streams for dispatch | Decouples order updates from rider matching and supports consumer-group processing |
+| SSE for tracking | Fits one-way server-to-client updates with a straightforward HTTP interface |
+| Tool-grounded support | Keeps order facts tied to backend tool results rather than unsupported model guesses |
 
 ---
 
-## AI usage log
+## ⚖️ Known Trade-offs
 
-AI tools were used as assistants. Every design decision was reviewed and is explained in the walkthrough.
+- ETA is an estimate and is not based on live traffic routing.
+- The current architecture is a modular monolith rather than independently deployed microservices.
+- Redis is an operational acceleration layer; PostgreSQL remains authoritative for business state.
+- SSE is a one-way streaming mechanism; clients use normal HTTP APIs for commands.
+- Gemini integration is optional and depends on external API availability and configuration.
+- A public deployment should be treated as verified only after the latest commit is deployed and the evaluator-facing endpoints are checked against that deployment.
 
-| Area | Tool | What it was used for | What I changed or verified |
+---
+
+## 🤖 AI Usage Log
+
+AI tools were used as development assistants during implementation and review. Every design decision was reviewed, tested, and can be explained in the walkthrough.
+
+| Area | Tool | Used for | What I verified or changed |
 |---|---|---|---|
-| Project setup | ChatGPT, Claude | Docker, Compose and Spring configuration | Ran every step locally, fixed the timezone and Docker build issues |
-| Schema design | ChatGPT, Claude | Initial schema review | Added capacity reservation, partial unique index, removed a constraint that blocked late-accept tests |
-| _add more rows as you build_ | | | |
-
----
-
-## Known limitations
-
-- ETA is distance based, not traffic aware.
-- Single-node deployment; SSE connections are held in memory.
-- Pricing, menus and restaurant discovery are out of scope.
+| Project setup | ChatGPT, Claude | Docker, Compose and Spring configuration | Ran every step locally; fixed the timezone issue and the Docker build context issue |
+| Schema design | ChatGPT, Claude | Schema review | Added capacity reservation, one-live-offer partial unique index; removed a constraint that blocked late-accept tests |
+| Dispatch and concurrency | ChatGPT, Claude | Design review of race conditions | Verified with concurrent integration tests and the dispatch simulation |
+| README | ChatGPT, Claude | Structure and wording | Checked every claim against the code and test results |
 
 ---
 
 <div align="center">
 
-**Built by [Md Kaif](https://github.com/Md-Kaif-coder)**
+### Built with care by [Md. Kaif](https://github.com/Md-Kaif-coder)
 
-*Java · Spring Boot · PostgreSQL · Redis · Docker · AWS*
+**Java · Spring Boot · PostgreSQL · Redis · Docker · AWS**
+
+*Tomato Live — reliable dispatch, accountable state, and live delivery visibility.*
 
 </div>
