@@ -19,13 +19,13 @@ Tomato Live is a modular monolith backend for food-order management, asynchronou
 
 ## Core Modules
 
-- **M1 â€“ Authentication:** JWT-based authentication, roles, and authorization.
-- **M2 â€“ Order Management:** Order creation, idempotency, and lifecycle transitions.
-- **M3 â€“ Rider Location:** Location ingestion and Redis GEO-based location storage.
-- **M4 â€“ Dispatch:** Asynchronous rider dispatch, offers, reservation management, and retries.
-- **M5 â€“ Tracking:** Live order tracking, status events, and ETA support.
-- **M6 â€“ Payments:** Signed payment webhook verification and idempotent event processing.
-- **M7 â€“ AI Support:** Customer support tools with order context and delay classification.
+- **M1 GÇô Authentication:** JWT-based authentication, roles, and authorization.
+- **M2 GÇô Order Management:** Order creation, idempotency, and lifecycle transitions.
+- **M3 GÇô Rider Location:** Location ingestion and Redis GEO-based location storage.
+- **M4 GÇô Dispatch:** Asynchronous rider dispatch, offers, reservation management, and retries.
+- **M5 GÇô Tracking:** Live order tracking, status events, and ETA support.
+- **M6 GÇô Payments:** Signed payment webhook verification and idempotent event processing.
+- **M7 GÇô AI Support:** Customer support tools with order context and delay classification.
 
 ## Architecture
 
