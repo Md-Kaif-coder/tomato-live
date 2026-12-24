@@ -34,3 +34,10 @@ build/
 .env
 target/
 *.log
+
+# Local diagnostic files
+startup-error.txt
+test-result.txt
+
+# Environment secrets
+.env

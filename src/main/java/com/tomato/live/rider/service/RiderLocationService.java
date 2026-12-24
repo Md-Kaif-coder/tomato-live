@@ -4,6 +4,7 @@ package com.tomato.live.rider.service;
 import java.time.OffsetDateTime;
 import java.util.UUID;
 
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.geo.Point;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
@@ -15,6 +16,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.web.server.ResponseStatusException;
 
 import com.tomato.live.rider.dto.UpdateRiderLocationResponse;
+import com.tomato.live.tracking.event.RiderLocationUpdatedEvent;
 
 @Service
 public class RiderLocationService {
@@ -26,12 +28,15 @@ public class RiderLocationService {
 
     private final JdbcTemplate jdbcTemplate;
     private final StringRedisTemplate redisTemplate;
+    private final ApplicationEventPublisher eventPublisher;
 
     public RiderLocationService(
             JdbcTemplate jdbcTemplate,
-            StringRedisTemplate redisTemplate) {
+            StringRedisTemplate redisTemplate,
+            ApplicationEventPublisher eventPublisher) {
         this.jdbcTemplate = jdbcTemplate;
         this.redisTemplate = redisTemplate;
+        this.eventPublisher = eventPublisher;
     }
 
     @Transactional
@@ -43,7 +48,8 @@ public class RiderLocationService {
         OffsetDateTime now = OffsetDateTime.now();
         String riderKey = riderId.toString();
 
-        int updated = jdbcTemplate.update("""
+        int updated = jdbcTemplate.update(
+                """
                 UPDATE riders
                 SET lat = ?,
                     lng = ?,
@@ -54,11 +60,12 @@ public class RiderLocationService {
 
         if (updated == 0) {
             throw new ResponseStatusException(
-                    HttpStatus.NOT_FOUND,
-                    "Rider not found");
+                    HttpStatus.NOT_FOUND, "Rider not found");
         }
 
         writeLocationToRedis(riderKey, lat, lng, now);
+eventPublisher.publishEvent(
+        new RiderLocationUpdatedEvent(riderId));
 
         return new UpdateRiderLocationResponse(
                 riderId, lat, lng, true, now);
@@ -70,11 +77,7 @@ public class RiderLocationService {
             double lng) {
 
         Runnable seed = () -> writeLocationToRedis(
-                riderId.toString(),
-                lat,
-                lng,
-                OffsetDateTime.now()
-        );
+                riderId.toString(), lat, lng, OffsetDateTime.now());
 
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(
@@ -83,8 +86,7 @@ public class RiderLocationService {
                         public void afterCommit() {
                             seed.run();
                         }
-                    }
-            );
+                    });
         } else {
             seed.run();
         }
@@ -97,20 +99,15 @@ public class RiderLocationService {
             OffsetDateTime timestamp) {
 
         redisTemplate.opsForGeo().add(
-                RIDER_GEO_KEY,
-                new Point(lng, lat),
-                riderKey
-        );
+                RIDER_GEO_KEY, new Point(lng, lat), riderKey);
 
         redisTemplate.opsForZSet().add(
                 RIDER_LAST_SEEN_KEY,
                 riderKey,
-                timestamp.toInstant().toEpochMilli()
-        );
+                timestamp.toInstant().toEpochMilli());
     }
 
     public boolean isRiderOnline(UUID riderId) {
-
         Double lastSeen = redisTemplate.opsForZSet()
                 .score(RIDER_LAST_SEEN_KEY, riderId.toString());
 
@@ -118,7 +115,8 @@ public class RiderLocationService {
             return false;
         }
 
-        return System.currentTimeMillis() - lastSeen
-                <= OFFLINE_THRESHOLD_MS;
+        double ageMs = System.currentTimeMillis() - lastSeen;
+
+        return ageMs >= 0 && ageMs <= OFFLINE_THRESHOLD_MS;
     }
 }

@@ -10,6 +10,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -23,7 +24,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import com.tomato.live.dispatch.service.DispatchService;
 import com.tomato.live.rider.service.RiderLocationService;
 
-@SpringBootTest
+@SpringBootTest(properties = {
+        "app.dispatch.workers-enabled=false"
+})
 class DispatchConcurrencyIntegrationTests {
 
     @Autowired
@@ -43,6 +46,7 @@ class DispatchConcurrencyIntegrationTests {
 
     @BeforeEach
     void setup() {
+
         customerId = createUser("CUSTOMER");
         restaurantId = createUser("RESTAURANT");
         riderId = createUser("RIDER");
@@ -55,10 +59,14 @@ class DispatchConcurrencyIntegrationTests {
         jdbc.update("""
                 INSERT INTO riders(
                     id, capacity, active_orders, reserved_orders,
-                    is_available, lat, lng
+                    is_available, lat, lng, last_location_at
                 )
-                VALUES (?, 1, 0, 0, TRUE, 28.6100, 77.2110)
+                VALUES (
+                    ?, 1, 0, 0, TRUE, 28.6100, 77.2110, NOW()
+                )
                 """, riderId);
+
+        long now = System.currentTimeMillis();
 
         redis.opsForGeo().add(
                 RiderLocationService.RIDER_GEO_KEY,
@@ -69,22 +77,70 @@ class DispatchConcurrencyIntegrationTests {
         redis.opsForZSet().add(
                 RiderLocationService.RIDER_LAST_SEEN_KEY,
                 riderId.toString(),
-                System.currentTimeMillis()
+                now
+        );
+
+        // Verify test rider exists in PostgreSQL.
+        Integer riderExists = jdbc.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM riders
+                WHERE id = ?
+                  AND last_location_at IS NOT NULL
+                """,
+                Integer.class,
+                riderId
+        );
+
+        assertEquals(
+                1,
+                riderExists,
+                "Test rider must exist with a location timestamp"
+        );
+
+        // Verify rider last-seen entry exists in Redis.
+        Double lastSeen = redis.opsForZSet().score(
+                RiderLocationService.RIDER_LAST_SEEN_KEY,
+                riderId.toString()
+        );
+
+        assertNotNull(
+                lastSeen,
+                "Rider must exist in Redis last-seen ZSET"
+        );
+
+        // Verify rider GEO entry exists.
+        var geoPositions = redis.opsForGeo().position(
+                RiderLocationService.RIDER_GEO_KEY,
+                riderId.toString()
+        );
+
+        assertNotNull(geoPositions);
+        assertFalse(geoPositions.isEmpty());
+        assertNotNull(
+                geoPositions.get(0),
+                "Rider must exist in Redis GEO"
         );
     }
 
-    UUID createUser(String role) {
+    private UUID createUser(String role) {
+
         UUID id = UUID.randomUUID();
 
         jdbc.update("""
                 INSERT INTO users(id, email, password_hash, name, role)
                 VALUES (?, ?, 'test-hash', 'Concurrency Test', ?)
-                """, id, id + "@concurrency-test.com", role);
+                """,
+                id,
+                id + "@concurrency-test.com",
+                role
+        );
 
         return id;
     }
 
-    UUID createReadyOrder() {
+    private UUID createReadyOrder() {
+
         UUID id = UUID.randomUUID();
 
         jdbc.update("""
@@ -93,43 +149,90 @@ class DispatchConcurrencyIntegrationTests {
                     payment_status, total, delivery_lat, delivery_lng
                 )
                 VALUES (?, ?, ?, 'READY', 'PAID', 100.00, 28.60, 77.20)
-                """, id, customerId, restaurantId);
+                """,
+                id,
+                customerId,
+                restaurantId
+        );
 
         orderIds.add(id);
+
         return id;
     }
 
     @AfterEach
     void cleanup() {
+
+        // Delete offers and outbox entries for test orders first.
         for (UUID orderId : orderIds) {
-            jdbc.update(
-                    "DELETE FROM dispatch_outbox WHERE order_id = ?",
-                    orderId);
+
             jdbc.update(
                     "DELETE FROM dispatch_offers WHERE order_id = ?",
-                    orderId);
+                    orderId
+            );
+
+            jdbc.update(
+                    "DELETE FROM dispatch_outbox WHERE order_id = ?",
+                    orderId
+            );
+
             jdbc.update(
                     "DELETE FROM orders WHERE id = ?",
-                    orderId);
+                    orderId
+            );
         }
 
-        redis.opsForGeo().remove(
-                RiderLocationService.RIDER_GEO_KEY,
-                riderId.toString());
+        if (riderId != null) {
 
-        redis.opsForZSet().remove(
-                RiderLocationService.RIDER_LAST_SEEN_KEY,
-                riderId.toString());
+            // Safety cleanup for offers referencing this rider.
+            jdbc.update(
+                    "DELETE FROM dispatch_offers WHERE rider_id = ?",
+                    riderId
+            );
 
-        jdbc.update("DELETE FROM riders WHERE id = ?", riderId);
-        jdbc.update("DELETE FROM restaurants WHERE id = ?", restaurantId);
+            redis.opsForGeo().remove(
+                    RiderLocationService.RIDER_GEO_KEY,
+                    riderId.toString()
+            );
 
-        jdbc.update("DELETE FROM users WHERE id IN (?, ?, ?)",
-                customerId, restaurantId, riderId);
+            redis.opsForZSet().remove(
+                    RiderLocationService.RIDER_LAST_SEEN_KEY,
+                    riderId.toString()
+            );
+
+            jdbc.update(
+                    "DELETE FROM riders WHERE id = ?",
+                    riderId
+            );
+        }
+
+        if (restaurantId != null) {
+
+            jdbc.update(
+                    "DELETE FROM restaurants WHERE id = ?",
+                    restaurantId
+            );
+        }
+
+        if (customerId != null
+                && restaurantId != null
+                && riderId != null) {
+
+            jdbc.update(
+                    "DELETE FROM users WHERE id IN (?, ?, ?)",
+                    customerId,
+                    restaurantId,
+                    riderId
+            );
+        }
+
+        orderIds.clear();
     }
 
     @Test
-    void parallelDispatchMustNotExceedRiderCapacity() throws Exception {
+    void parallelDispatchMustNotExceedRiderCapacity()
+            throws Exception {
+
         UUID order1 = createReadyOrder();
         UUID order2 = createReadyOrder();
 
@@ -142,50 +245,101 @@ class DispatchConcurrencyIntegrationTests {
         CountDownLatch start = new CountDownLatch(1);
 
         try {
+
             List<Future<UUID>> futures = new ArrayList<>();
 
             for (int i = 0; i < workers; i++) {
-                final UUID orderId = i % 2 == 0 ? order1 : order2;
+
+                final UUID orderId =
+                        i % 2 == 0 ? order1 : order2;
 
                 futures.add(executor.submit(() -> {
+
                     ready.countDown();
-                    start.await();
+
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException(
+                                "Dispatch start timed out"
+                        );
+                    }
+
                     return dispatchService.dispatchOrder(orderId);
                 }));
             }
 
-            ready.await();
+            assertTrue(
+                    ready.await(10, TimeUnit.SECONDS),
+                    "Workers did not become ready"
+            );
+
             start.countDown();
 
             int successfulOffers = 0;
 
             for (Future<UUID> future : futures) {
+
                 if (future.get() != null) {
                     successfulOffers++;
                 }
             }
 
             Integer totalOffers = jdbc.queryForObject("""
-                    SELECT COUNT(*) FROM dispatch_offers
-                    WHERE rider_id = ? AND status = 'PENDING'
-                    """, Integer.class, riderId);
+                    SELECT COUNT(*)
+                    FROM dispatch_offers
+                    WHERE rider_id = ?
+                      AND status = 'PENDING'
+                    """,
+                    Integer.class,
+                    riderId
+            );
 
             Integer reserved = jdbc.queryForObject("""
-                    SELECT reserved_orders FROM riders WHERE id = ?
-                    """, Integer.class, riderId);
+                    SELECT reserved_orders
+                    FROM riders
+                    WHERE id = ?
+                    """,
+                    Integer.class,
+                    riderId
+            );
 
             Integer active = jdbc.queryForObject("""
-                    SELECT active_orders FROM riders WHERE id = ?
-                    """, Integer.class, riderId);
+                    SELECT active_orders
+                    FROM riders
+                    WHERE id = ?
+                    """,
+                    Integer.class,
+                    riderId
+            );
 
-            assertEquals(1, successfulOffers);
-            assertEquals(1, totalOffers);
+            assertEquals(
+                    1,
+                    successfulOffers,
+                    "Only one order should reserve the rider"
+            );
+
+            assertEquals(
+                    1,
+                    totalOffers,
+                    "Exactly one pending offer should exist"
+            );
+
             assertEquals(1, reserved);
             assertEquals(0, active);
-            assertTrue(reserved + active <= 1);
+
+            assertTrue(
+                    reserved + active <= 1,
+                    "Rider capacity must never be exceeded"
+            );
 
         } finally {
+
+            start.countDown();
             executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(10, TimeUnit.SECONDS),
+                    "Dispatch workers did not terminate"
+            );
         }
     }
 
@@ -204,37 +358,71 @@ class DispatchConcurrencyIntegrationTests {
         CountDownLatch start = new CountDownLatch(1);
 
         try {
+
             List<Future<UUID>> futures = new ArrayList<>();
 
             for (int i = 0; i < workers; i++) {
+
                 futures.add(executor.submit(() -> {
+
                     ready.countDown();
-                    start.await();
+
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException(
+                                "Dispatch start timed out"
+                        );
+                    }
+
                     return dispatchService.dispatchOrder(orderId);
                 }));
             }
 
-            ready.await();
+            assertTrue(
+                    ready.await(10, TimeUnit.SECONDS),
+                    "Workers did not become ready"
+            );
+
             start.countDown();
 
             int successfulOffers = 0;
 
             for (Future<UUID> future : futures) {
+
                 if (future.get() != null) {
                     successfulOffers++;
                 }
             }
 
             Integer count = jdbc.queryForObject("""
-                    SELECT COUNT(*) FROM dispatch_offers
+                    SELECT COUNT(*)
+                    FROM dispatch_offers
                     WHERE order_id = ?
-                    """, Integer.class, orderId);
+                    """,
+                    Integer.class,
+                    orderId
+            );
 
-            assertEquals(1, successfulOffers);
-            assertEquals(1, count);
+            assertEquals(
+                    1,
+                    successfulOffers,
+                    "Only one concurrent request should create an offer"
+            );
+
+            assertEquals(
+                    1,
+                    count,
+                    "An order must never have duplicate offers"
+            );
 
         } finally {
+
+            start.countDown();
             executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(10, TimeUnit.SECONDS),
+                    "Dispatch workers did not terminate"
+            );
         }
     }
 }

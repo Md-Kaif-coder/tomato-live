@@ -1,6 +1,8 @@
 
 package com.tomato.live.order.repository;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.UUID;
 
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -9,6 +11,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import com.tomato.live.order.entity.Order;
+import com.tomato.live.order.entity.OrderStatus;
 
 public interface OrderRepository extends JpaRepository<Order, UUID> {
 
@@ -26,8 +29,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
             """, nativeQuery = true)
     int acceptPaidOrder(
             @Param("orderId") UUID orderId,
-            @Param("restaurantId") UUID restaurantId
-    );
+            @Param("restaurantId") UUID restaurantId);
 
     // ACCEPTED -> READY
     @Modifying(flushAutomatically = true, clearAutomatically = true)
@@ -44,8 +46,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
             """, nativeQuery = true)
     int markOrderReady(
             @Param("orderId") UUID orderId,
-            @Param("restaurantId") UUID restaurantId
-    );
+            @Param("restaurantId") UUID restaurantId);
 
     // READY -> PICKED_UP
     @Modifying(flushAutomatically = true, clearAutomatically = true)
@@ -61,8 +62,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
             """, nativeQuery = true)
     int markOrderPickedUp(
             @Param("orderId") UUID orderId,
-            @Param("riderId") UUID riderId
-    );
+            @Param("riderId") UUID riderId);
 
     // PICKED_UP -> DELIVERED
     @Modifying(flushAutomatically = true, clearAutomatically = true)
@@ -78,8 +78,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
             """, nativeQuery = true)
     int markOrderDelivered(
             @Param("orderId") UUID orderId,
-            @Param("riderId") UUID riderId
-    );
+            @Param("riderId") UUID riderId);
 
     // PLACED -> CANCELLED
     @Modifying(flushAutomatically = true, clearAutomatically = true)
@@ -95,6 +94,10 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
             """, nativeQuery = true)
     int cancelPlacedOrder(
             @Param("orderId") UUID orderId,
-            @Param("customerId") UUID customerId
-    );
+            @Param("customerId") UUID customerId);
+
+    // Find active orders assigned to a rider for live tracking.
+    List<Order> findByRiderIdAndStatusIn(
+            UUID riderId,
+            Collection<OrderStatus> statuses);
 }
